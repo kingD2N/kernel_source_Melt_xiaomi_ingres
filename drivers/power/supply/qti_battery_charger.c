@@ -594,6 +594,10 @@ struct battery_chg_dev {
 	u32				thermal_fcc_ua;
 	u32				restrict_fcc_ua;
 	u32				last_fcc_ua;
+	/* last constant_charge_current request in uA, -1 = none (fcc_cap_ua) */
+	int				user_fcc_ua;
+	struct mutex			fcc_lock;
+	struct work_struct		fcc_cap_work;
 	u32				usb_icl_ua;
 	u32				reverse_chg_flag;
 	u32				boost_mode;
@@ -1580,6 +1584,7 @@ static void handle_notification(struct battery_chg_dev *bcdev, void *data,
 	case BC_USB_STATUS_GET:
 		pst = &bcdev->psy_list[PSY_TYPE_USB];
 		schedule_work(&bcdev->usb_type_work);
+		schedule_work(&bcdev->fcc_cap_work);
 		break;
 	case BC_WLS_STATUS_GET:
 		pst = &bcdev->psy_list[PSY_TYPE_WLS];
@@ -1891,19 +1896,72 @@ static ssize_t quick_charge_type_show(struct class *c,
 }
 static CLASS_ATTR_RO(quick_charge_type);
 
-static int battery_psy_set_fcc(struct battery_chg_dev *bcdev, u32 prop_id, int val)
+/*
+ * Charge current (FCC) cap of about 100 W at the charger. ingres has a
+ * two-cell series battery (~8.8 V), so 10 A of battery current is roughly
+ * 100 W from the charger, the highest "Limit charging power" step of Ingres
+ * Parts. constant_charge_current requests are clamped to the cap and a
+ * release (-1) becomes the cap itself, so the phone never charges faster
+ * whether or not an app sets a limit. The ADSP can drop the request on its
+ * own, so the last one is sent again when the ADSP comes up, when the USB
+ * state changes and when the panel turns on. 0 = no cap (stock behaviour).
+ */
+static int fcc_cap_ua = 10000000;
+module_param(fcc_cap_ua, int, 0644);
+MODULE_PARM_DESC(fcc_cap_ua, "FCC cap in uA for constant_charge_current (0 = no cap)");
+
+static u32 battery_psy_fcc_effective(int val)
+{
+	int cap = READ_ONCE(fcc_cap_ua);
+
+	if (cap <= 0)
+		return val < 0 ? UINT_MAX : val;
+	if (val < 0 || val > cap)
+		return cap;
+	return val;
+}
+
+/* Send the last constant_charge_current request, clamped to fcc_cap_ua. */
+static int battery_psy_apply_fcc(struct battery_chg_dev *bcdev)
 {
 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
-	u32 temp;
+	u32 fcc;
 	int rc;
 
-	temp = val;
-	if (val < 0)
-		temp = UINT_MAX;
+	mutex_lock(&bcdev->fcc_lock);
+	/* Nothing requested and no cap: leave the ADSP default alone. */
+	if (bcdev->user_fcc_ua < 0 && READ_ONCE(fcc_cap_ua) <= 0) {
+		mutex_unlock(&bcdev->fcc_lock);
+		return 0;
+	}
+	fcc = battery_psy_fcc_effective(bcdev->user_fcc_ua);
+	rc = write_property_id(bcdev, pst, BATT_CONSTANT_CURRENT, fcc);
+	mutex_unlock(&bcdev->fcc_lock);
 
-	rc = write_property_id(bcdev, pst, prop_id, temp);
+	if (!rc)
+		pr_debug("Set FCC to %u (requested %d)\n", fcc, bcdev->user_fcc_ua);
 
 	return rc;
+}
+
+static void battery_chg_fcc_cap_work(struct work_struct *work)
+{
+	struct battery_chg_dev *bcdev = container_of(work,
+					struct battery_chg_dev, fcc_cap_work);
+	int rc;
+
+	rc = battery_psy_apply_fcc(bcdev);
+	if (rc < 0)
+		pr_err("Failed to apply FCC cap, rc=%d\n", rc);
+}
+
+static int battery_psy_set_fcc(struct battery_chg_dev *bcdev, u32 prop_id, int val)
+{
+	mutex_lock(&bcdev->fcc_lock);
+	bcdev->user_fcc_ua = val;
+	mutex_unlock(&bcdev->fcc_lock);
+
+	return battery_psy_apply_fcc(bcdev);
 }
 
 static int usb_psy_get_prop(struct power_supply *psy,
@@ -2315,6 +2373,8 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
 	battery_chg_notify_enable(bcdev);
 
 	msleep(200);
+
+	schedule_work(&bcdev->fcc_cap_work);
 
 	if (bcdev->last_fcc_ua) {
 		rc = __battery_psy_set_charge_current(bcdev,
@@ -8159,6 +8219,7 @@ static void panel_event_notifier_callback(enum panel_event_notifier_tag tag,
 		break;
 	case DRM_PANEL_EVENT_UNBLANK:
 		battery_chg_notify_enable(bcdev);
+		schedule_work(&bcdev->fcc_cap_work);
 		break;
 	default:
 		break;
@@ -8319,12 +8380,15 @@ static int battery_chg_probe(struct platform_device *pdev)
 		devm_kzalloc(&pdev->dev, MAX_STR_LEN, GFP_KERNEL);
 
 	mutex_init(&bcdev->rw_lock);
+	mutex_init(&bcdev->fcc_lock);
+	bcdev->user_fcc_ua = -1;
 	init_rwsem(&bcdev->state_sem);
 	init_completion(&bcdev->ack);
 	init_completion(&bcdev->fw_buf_ack);
 	init_completion(&bcdev->fw_update_ack);
 	INIT_WORK(&bcdev->subsys_up_work, battery_chg_subsys_up_work);
 	INIT_WORK(&bcdev->usb_type_work, battery_chg_update_usb_type_work);
+	INIT_WORK(&bcdev->fcc_cap_work, battery_chg_fcc_cap_work);
 	INIT_WORK(&bcdev->battery_check_work, battery_chg_check_status_work);
 	INIT_WORK(&bcdev->pen_notifier_work, pen_charge_notifier_work);
 	INIT_WORK(&bcdev->current_battery_level_notifier_work, current_battery_level_notifier_work);
@@ -8395,6 +8459,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 	battery_chg_add_debugfs(bcdev);
 	bcdev->notify_en = false;
 	battery_chg_notify_enable(bcdev);
+	schedule_work(&bcdev->fcc_cap_work);
 	device_init_wakeup(bcdev->dev, true);
 	rc = register_extcon_conn_type(bcdev);
 
@@ -8440,6 +8505,7 @@ error:
 
 	pmic_glink_unregister_client(bcdev->client);
 	cancel_work_sync(&bcdev->usb_type_work);
+	cancel_work_sync(&bcdev->fcc_cap_work);
 	cancel_work_sync(&bcdev->subsys_up_work);
 	cancel_work_sync(&bcdev->battery_check_work);
 	complete(&bcdev->ack);
@@ -8471,6 +8537,7 @@ static int battery_chg_remove(struct platform_device *pdev)
 	pmic_glink_unregister_client(bcdev->client);
 	cancel_work_sync(&bcdev->subsys_up_work);
 	cancel_work_sync(&bcdev->usb_type_work);
+	cancel_work_sync(&bcdev->fcc_cap_work);
 	cancel_work_sync(&bcdev->battery_check_work);
 	unregister_reboot_notifier(&bcdev->reboot_notifier);
 	unregister_reboot_notifier(&bcdev->shutdown_notifier);
